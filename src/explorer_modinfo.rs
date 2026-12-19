@@ -68,10 +68,8 @@ unsafe fn desktop_shell_pid() -> Option<u32> {
     let progman = FindWindowA(s!("Progman"), s!("Program Manager"));
     let mut shell_window = HWND::default();
 
-    if !progman.0.is_null()
-        && !FindWindowExA(progman, HWND::default(), s!("SHELLDLL_DefView"), PCSTR::null())
-            .0
-            .is_null()
+    if progman.0 != 0
+        && FindWindowExA(progman, HWND::default(), s!("SHELLDLL_DefView"), PCSTR::null()).0 != 0
     {
         shell_window = progman;
     } else {
@@ -81,15 +79,15 @@ unsafe fn desktop_shell_pid() -> Option<u32> {
             s!("WorkerW"),
             PCSTR::null(),
         );
-        while !worker.0.is_null() {
-            if !FindWindowExA(
+        while worker.0 != 0 {
+            if FindWindowExA(
                 worker,
                 HWND::default(),
                 s!("SHELLDLL_DefView"),
                 PCSTR::null(),
             )
             .0
-            .is_null()
+            != 0
             {
                 shell_window = worker;
                 break;
@@ -103,7 +101,7 @@ unsafe fn desktop_shell_pid() -> Option<u32> {
         }
     }
 
-    if shell_window.0.is_null() {
+    if shell_window.0 == 0 {
         return None;
     }
     let mut pid = 0u32;
