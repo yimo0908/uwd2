@@ -4,13 +4,17 @@ use std::path::Path;
 
 use windows::core::imp::CloseHandle;
 use windows::core::PCSTR;
-use windows::Win32::Foundation::{GetLastError, FALSE, HANDLE, HMODULE};
+use windows::core::s;
+use windows::Win32::Foundation::{GetLastError, FALSE, HANDLE, HMODULE, HWND};
 use windows::Win32::System::Diagnostics::Debug::{
     ReadProcessMemory, SymGetModuleInfo64, SymInitialize, SymLoadModuleEx, SymSetOptions,
     IMAGEHLP_MODULE64, SYMOPT_UNDNAME, SYM_LOAD_FLAGS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleExA;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowA, FindWindowExA, GetWindowThreadProcessId,
+};
 
 use crate::constants::*;
 
@@ -28,32 +32,94 @@ pub unsafe fn get_shell32_offset() -> u64 {
 }
 
 pub unsafe fn get_explorer_handle() -> HANDLE {
-    let explorerid =
-        // initialize sysinfo with process info
-        sysinfo::System::new_with_specifics(
-            sysinfo::RefreshKind::new().with_processes(sysinfo::ProcessRefreshKind::everything()),
-        )
-            // get explorer
-            .processes()
-            .values()
-            .find(|proc| {
-                if let Some(p) = proc.exe() {
-                    p == Path::new(r"C:\Windows\explorer.exe")
-                } else {
-                    false
-                }
-            })
-            .unwrap()
-            // get PID
-            .pid()
-            .as_u32();
+    // Prefer the process that owns the desktop shell window. Picking the first
+    // explorer.exe can hit a window-only process when "Launch folder windows in
+    // a separate process" is enabled, leaving the watermark untouched.
+    if let Some(pid) = desktop_shell_pid() {
+        if let Ok(handle) = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid) {
+            return handle;
+        }
+    }
+
+    // Fallback: the first explorer.exe process reported by sysinfo.
+    let explorerid = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::new().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .processes()
+    .values()
+    .find(|proc| {
+        if let Some(p) = proc.exe() {
+            p == Path::new(r"C:\Windows\explorer.exe")
+        } else {
+            false
+        }
+    })
+    .unwrap()
+    .pid()
+    .as_u32();
 
     OpenProcess(PROCESS_ALL_ACCESS, FALSE, explorerid).unwrap()
+}
+
+/// Find the PID of the explorer.exe process that owns the desktop shell view.
+/// The view is `SHELLDLL_DefView`, usually a child of `Progman`, but it can be
+/// hosted by a `WorkerW` window instead.
+unsafe fn desktop_shell_pid() -> Option<u32> {
+    let progman = FindWindowA(s!("Progman"), s!("Program Manager"));
+    let mut shell_window = HWND::default();
+
+    if !progman.0.is_null()
+        && !FindWindowExA(progman, HWND::default(), s!("SHELLDLL_DefView"), PCSTR::null())
+            .0
+            .is_null()
+    {
+        shell_window = progman;
+    } else {
+        let mut worker = FindWindowExA(
+            HWND::default(),
+            HWND::default(),
+            s!("WorkerW"),
+            PCSTR::null(),
+        );
+        while !worker.0.is_null() {
+            if !FindWindowExA(
+                worker,
+                HWND::default(),
+                s!("SHELLDLL_DefView"),
+                PCSTR::null(),
+            )
+            .0
+            .is_null()
+            {
+                shell_window = worker;
+                break;
+            }
+            worker = FindWindowExA(
+                HWND::default(),
+                worker,
+                s!("WorkerW"),
+                PCSTR::null(),
+            );
+        }
+    }
+
+    if shell_window.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(shell_window, Some(&mut pid as *mut u32));
+    if pid == 0 { None } else { Some(pid) }
 }
 
 /// Reads `expected.len()` bytes from the live explorer process at
 /// `shell32_base + rva` and returns true only if they exactly match `expected`.
 pub unsafe fn verify_rva(rva: u32, expected: &[u8]) -> bool {
+    // An empty anchor makes the 0-byte read compare equal to an empty buffer,
+    // which would "verify" any RVA and let us patch the wrong address.
+    if expected.is_empty() {
+        return false;
+    }
+
     let base = get_shell32_offset();
     let handle = get_explorer_handle();
     let addr = (base + rva as u64) as *const c_void;
